@@ -351,300 +351,90 @@ function Convert-BitmapToEscPosRaster([System.Drawing.Bitmap]$bmp, [bool]$cut, [
 
 $script:ResolvedFontName = $null
 $script:LastFontName = $null
-function Resolve-ReceiptFontName {
-  if ($script:ResolvedFontName) { return $script:ResolvedFontName }
-  $installed = @()
-  try {
-    $installed = @([System.Drawing.FontFamily]::Families | ForEach-Object { [string]$_.Name })
-  } catch {
-    $installed = @()
+function Find-BrowserRenderer {
+  $envBin = [string]$env:ARTZ_BROWSER_BIN
+  if ($envBin -and (Test-Path -LiteralPath $envBin)) { return $envBin }
+  $cands = @(
+    (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'),
+    (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe'),
+    (Join-Path ${env:ProgramFiles(x86)} 'Google\Chrome\Application\chrome.exe'),
+    (Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'),
+    (Join-Path $env:LocalAppData 'Microsoft\Edge\Application\msedge.exe'),
+    (Join-Path $env:LocalAppData 'Google\Chrome\Application\chrome.exe')
+  )
+  foreach ($c in $cands) {
+    if ($c -and (Test-Path -LiteralPath $c)) { return $c }
   }
-  foreach ($cand in @('Dubai', 'Segoe UI', 'Tahoma')) {
-    if ($installed | Where-Object { $_.Equals($cand, [System.StringComparison]::OrdinalIgnoreCase) }) {
-      $script:ResolvedFontName = $cand
-      return $cand
-    }
+  foreach ($n in @('msedge.exe', 'chrome.exe')) {
+    $cmd = Get-Command $n -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) { return $cmd.Source }
   }
-  $script:ResolvedFontName = 'Tahoma'
-  return 'Tahoma'
+  return ''
 }
 
 function Render-ReceiptBitmap($job, [int]$paperMm, [double]$fontScale = 1.0) {
+  $html = [string](Get-Prop $job 'html' '')
+  if (-not $html.Trim()) { throw 'html_required' }
+  $bin = Find-BrowserRenderer
+  if (-not $bin) { throw 'browser_missing' }
   $width = $(if ($paperMm -eq 58) { 384 } else { 576 })
-  $pad = 12
-  $innerW = $width - (2 * $pad)
-  $lang = [string](Get-Prop $job 'lang' 'ar')
-  $isEn = ($lang -eq 'en')
+  $height = [int](Get-Prop $job 'heightPx' 4000)
+  if ($height -lt 600) { $height = 600 }
+  if ($height -gt 12000) { $height = 12000 }
 
-  $fs = Resolve-FontScale $fontScale
-  $szGrand    = [int][Math]::Round(42 * $fs)
-  $szTitle    = [int][Math]::Round(34 * $fs)
-  $szStore    = [int][Math]::Round(26 * $fs)
-  $szInvTitle = [int][Math]::Round(22 * $fs)
-  $szBold     = [int][Math]::Round(26 * $fs)
-  $szNorm     = [int][Math]::Round(24 * $fs)
-  $szSmall    = [int][Math]::Round(20 * $fs)
-  $fontName = Resolve-ReceiptFontName
-  $script:LastFontName = $fontName
-  $fGrand    = New-Object System.Drawing.Font($fontName, $szGrand, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
-  $fTitle    = New-Object System.Drawing.Font($fontName, $szTitle, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
-  $fStore    = New-Object System.Drawing.Font($fontName, $szStore, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
-  $fInvTitle = New-Object System.Drawing.Font($fontName, $szInvTitle, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
-  $fBold     = New-Object System.Drawing.Font($fontName, $szBold, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
-  $fNorm     = New-Object System.Drawing.Font($fontName, $szNorm, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
-  $fSmall    = New-Object System.Drawing.Font($fontName, $szSmall, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
-  $brush  = [System.Drawing.Brushes]::Black
-  $pen    = New-Object System.Drawing.Pen([System.Drawing.Color]::Black, 1.5)
-  $pen.DashStyle = [System.Drawing.Drawing2D.DashStyle]::Dash
-  $penSolid = New-Object System.Drawing.Pen([System.Drawing.Color]::Black, 2.5)
-
-  $fmtC = New-Object System.Drawing.StringFormat
-  $fmtC.Alignment = [System.Drawing.StringAlignment]::Center
-  if (-not $isEn) { $fmtC.FormatFlags = [System.Drawing.StringFormatFlags]::DirectionRightToLeft }
-
-  $fmtR = New-Object System.Drawing.StringFormat
-  $fmtR.Alignment = [System.Drawing.StringAlignment]::Near
-  if (-not $isEn) { $fmtR.FormatFlags = [System.Drawing.StringFormatFlags]::DirectionRightToLeft }
-
-  $fmtVal = New-Object System.Drawing.StringFormat
-  $fmtVal.Alignment = [System.Drawing.StringAlignment]::Far
-
-  # Measure pass using a tiny scratch bitmap
-  $scratch = New-Object System.Drawing.Bitmap(1, 1)
-  $mg = [System.Drawing.Graphics]::FromImage($scratch)
-
-  $ops = New-Object System.Collections.ArrayList
-  $y = 10
-
-  $addCenter = {
-    param([string]$txt, $font, [int]$extra)
-    if ([string]::IsNullOrWhiteSpace($txt)) { return }
-    $sz = $mg.MeasureString($txt, $font, $innerW, $fmtC)
-    $h = [Math]::Ceiling($sz.Height) + $extra
-    [void]$ops.Add(@{ kind = 'c'; text = $txt; font = $font; y = $y; h = $h })
-    $script:_curY += $h
-  }
-  $addRow = {
-    param([string]$lbl, [string]$val, $font, [int]$extra, $valFont = $null, [bool]$box = $false, [bool]$noWrap = $false)
-    if (-not $valFont) { $valFont = $font }
-    $fmtVM = New-Object System.Drawing.StringFormat
-    $fmtVM.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
-    $szV0 = $mg.MeasureString($val, $valFont, $innerW, $fmtVM)
-    $fmtVM.Dispose()
-    $valW = [int][Math]::Ceiling([Math]::Min(($innerW * 0.50), [Math]::Max(($innerW * 0.30), ($szV0.Width + 10))))
-    $lblW = [Math]::Max(40, ($innerW - $valW - 6))
-    $fmtLM = New-Object System.Drawing.StringFormat
-    $fmtLM.Alignment = [System.Drawing.StringAlignment]::Near
-    if (-not $isEn) { $fmtLM.FormatFlags = [System.Drawing.StringFormatFlags]::DirectionRightToLeft }
-    if ($noWrap) { $fmtLM.FormatFlags = $fmtLM.FormatFlags -bor [System.Drawing.StringFormatFlags]::NoWrap }
-    $hL = [Math]::Ceiling(($mg.MeasureString($lbl, $font, $lblW, $fmtLM)).Height)
-    $fmtLM.Dispose()
-    $hV = [Math]::Ceiling($szV0.Height)
-    $padBox = $(if ($box) { 10 } else { 0 })
-    $h = [Math]::Max($hL, $hV) + $extra + $padBox
-    [void]$ops.Add(@{ kind = 'r'; lbl = $lbl; val = $val; font = $font; valFont = $valFont; lblW = $lblW; valW = $valW; box = $box; noWrap = $noWrap; y = $y; h = $h })
-    $script:_curY += $h
-  }
-  $addHr = {
-    [void]$ops.Add(@{ kind = 'hr'; y = $y + 5; h = 11 })
-    $script:_curY += 11
-  }
-
-  $script:_curY = $y
-  $logoBmp = $null
-  $logoRaw = [string](Get-Prop $job 'logo' '')
-  if ($logoRaw -and $logoRaw -match '^data:image/[^;]+;base64,(.+)$') {
+  $tmpDir = Join-Path $env:TEMP ('artz_html_' + [guid]::NewGuid().ToString('N').Substring(0, 10))
+  $profDir = Join-Path $tmpDir 'profile'
+  New-Item -ItemType Directory -Path $profDir -Force | Out-Null
+  $htmlPath = Join-Path $tmpDir 'receipt.html'
+  $pngPath = Join-Path $tmpDir 'receipt.png'
+  try {
+    [IO.File]::WriteAllText($htmlPath, $html, (New-Object System.Text.UTF8Encoding($false)))
+    $uri = ([System.Uri]$htmlPath).AbsoluteUri
+    $ok = $false
+    foreach ($hFlag in @('--headless=new', '--headless')) {
+      $argsList = @(
+        $hFlag, '--disable-gpu', '--disable-extensions', '--disable-plugins', '--disable-javascript',
+        '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--disable-sync',
+        '--hide-scrollbars', '--force-device-scale-factor=1', '--default-background-color=ffffffff',
+        '--host-resolver-rules=MAP * ~NOTFOUND',
+        ('--user-data-dir=' + $profDir),
+        ('--window-size=' + $width + ',' + $height),
+        '--virtual-time-budget=2000',
+        ('--screenshot=' + $pngPath),
+        $uri
+      )
+      $p = Start-Process -FilePath $bin -ArgumentList $argsList -NoNewWindow -PassThru
+      if ($p.WaitForExit(20000) -and (Test-Path -LiteralPath $pngPath) -and ((Get-Item -LiteralPath $pngPath).Length -gt 0)) {
+        $ok = $true
+        break
+      }
+      try { if (-not $p.HasExited) { $p.Kill() } } catch {}
+    }
+    if (-not $ok) { throw 'browser_render_err' }
+    $src = New-Object System.Drawing.Bitmap($pngPath)
     try {
-      $lBytes = [Convert]::FromBase64String($matches[1])
-      $lMs = New-Object System.IO.MemoryStream(,$lBytes)
-      $lImg = [System.Drawing.Image]::FromStream($lMs)
-      $maxLW = [Math]::Min($innerW, [int][Math]::Round($width * 0.50))
-      $maxLH = $(if ($paperMm -eq 58) { 96 } else { 130 })
-      $lRatio = [Math]::Min([Math]::Min(1.0, ($maxLW / [double][Math]::Max(1, $lImg.Width))), ($maxLH / [double][Math]::Max(1, $lImg.Height)))
-      $lw = [Math]::Max(1, [int][Math]::Round($lImg.Width * $lRatio))
-      $lh = [Math]::Max(1, [int][Math]::Round($lImg.Height * $lRatio))
-      $logoBmp = New-Object System.Drawing.Bitmap($lw, $lh)
-      $lg = [System.Drawing.Graphics]::FromImage($logoBmp)
-      $lg.Clear([System.Drawing.Color]::White)
-      $lg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-      $lg.DrawImage($lImg, 0, 0, $lw, $lh)
-      $lg.Dispose(); $lImg.Dispose(); $lMs.Dispose()
-      $y = $script:_curY
-      [void]$ops.Add(@{ kind = 'img'; img = $logoBmp; x = [int](($width - $lw) / 2); y = $y; w = $lw; h = $lh })
-      $script:_curY += ($lh + 6)
-    } catch {
-      if ($logoBmp) { try { $logoBmp.Dispose() } catch {}; $logoBmp = $null }
-      Write-AgentLog ('LOGO_DECODE_SKIP ' + $_.Exception.Message)
-    }
-  }
-  $storeName = ([string](Get-Prop $job 'storeName' '')).Trim()
-  if ($storeName) { $y = $script:_curY; & $addCenter $storeName $fStore 3 }
-  $vatNo = ([string](Get-Prop $job 'vatNo' '')).Trim()
-  if ($vatNo) {
-    $vatLbl = ([string](Get-Prop $job 'vatLabel' $(if ($isEn) { 'VAT No.' } else { 'الرقم الضريبي' }))).Trim()
-    $y = $script:_curY; & $addCenter ($(if ($vatLbl) { $vatLbl + ': ' + $vatNo } else { $vatNo })) $fSmall 2
-  }
-  $phone = ([string](Get-Prop $job 'phone' '')).Trim()
-  if ($phone) {
-    $phoneLbl = ([string](Get-Prop $job 'phoneLabel' $(if ($isEn) { 'Phone' } else { 'الجوال' }))).Trim()
-    $y = $script:_curY; & $addCenter ($(if ($phoneLbl) { $phoneLbl + ': ' + $phone } else { $phone })) $fSmall 2
-  }
-  $address = ([string](Get-Prop $job 'address' '')).Trim()
-  if ($address) { $y = $script:_curY; & $addCenter $address $fSmall 2 }
-  $title = ([string](Get-Prop $job 'title' '')).Trim()
-  if (-not $title) { $title = $(if ($isEn) { 'INVOICE' } else { 'فاتورة' }) }
-  $y = $script:_curY; & $addCenter $title $fInvTitle 3
-  $y = $script:_curY; & $addHr
-
-  $seqVal = Get-Prop $job 'seq' ''
-  $noVal = Get-Prop $job 'no' ''
-  if ($seqVal -or $noVal) {
-    $invLbl = $(if ($isEn) { 'Invoice #' } else { 'فاتورة رقم' })
-    $invNum = [string]$(if ($noVal) { $noVal } else { $seqVal })
-    $y = $script:_curY; & $addRow $invLbl $invNum $fBold 2
-  }
-  $dateText = [string](Get-Prop $job 'dateText' '')
-  if ($dateText) {
-    $y = $script:_curY; & $addRow $(if ($isEn) { 'Date' } else { 'التاريخ' }) $dateText $fSmall 2
-  }
-  $byVal = [string](Get-Prop $job 'by' '')
-  if ($byVal) {
-    $y = $script:_curY; & $addRow $(if ($isEn) { 'Cashier' } else { 'الكاشير' }) $byVal $fSmall 2
-  }
-  $custVal = ([string](Get-Prop $job 'customer' '')).Trim()
-  if (-not $custVal -or $custVal -match '^(عميل|عميلة|عميل نقدي|عميلة نقدية|عميل غير مسجل|زائر|cash customer|unregistered customer|guest)$') {
-    $custVal = $(if ($isEn) { 'Unregistered customer' } else { 'عميل غير مسجل' })
-  }
-  $y = $script:_curY; & $addRow $(if ($isEn) { 'Customer' } else { 'العميل' }) $custVal $fSmall 2
-
-  $items = Get-Prop $job 'items' $null
-  if ($items -and $items.Count -gt 0) {
-    $y = $script:_curY; & $addHr
-    foreach ($it in $items) {
-      $nm = [string]$(if ($isEn -and (Get-Prop $it 'en' '')) { Get-Prop $it 'en' '' } else { Get-Prop $it 'ar' '' })
-      if (-not $nm) { $nm = [string](Get-Prop $it 'name' '') }
-      $qty = [double](Get-Prop $it 'q' 1)
-      if ($qty -le 0) { $qty = 1 }
-      $pr = [double](Get-Prop $it 'p' 0)
-      $lineTotal = ('{0:N2}' -f ($qty * $pr))
-      $lbl = $(if ($qty -gt 1) { $nm + ' x' + $qty } else { $nm })
-      $y = $script:_curY; & $addRow $lbl $lineTotal $fNorm 3
-    }
-  }
-
-  $y = $script:_curY; & $addHr
-  $rows = Get-Prop $job 'totals' $null
-  if ($rows -and $rows.Count -gt 0) {
-    foreach ($tr in $rows) {
-      $isSmall = [bool](Get-Prop $tr 'small' $false)
-      $isBold = [bool](Get-Prop $tr 'bold' $false)
-      $isBig = [bool](Get-Prop $tr 'big' $false)
-      $isValBig = [bool](Get-Prop $tr 'valBig' $false)
-      $isBox = [bool](Get-Prop $tr 'box' $false)
-      $isNoWrap = [bool](Get-Prop $tr 'singleLine' $false)
-      $tf = $(if ($isSmall) { $fSmall } elseif ($isBold) { $fBold } else { $fNorm })
-      if ($isBig -and -not $isSmall) { $tf = $fTitle }
-      $vf = $(if ($isValBig) { $fGrand } elseif ($isBig) { $fTitle } elseif ($isBold) { $fBold } else { $tf })
-      $y = $script:_curY; & $addRow ([string](Get-Prop $tr 'l' '')) ([string](Get-Prop $tr 'v' '')) $tf 3 $vf $isBox $isNoWrap
-    }
-  } else {
-    $totVal = [double](Get-Prop $job 'total' 0)
-    $y = $script:_curY; & $addRow $(if ($isEn) { 'TOTAL' } else { 'الإجمالي' }) ('{0:N2}' -f $totVal) $fBold 4 $fGrand $true $true
-  }
-
-  $payVal = ([string](Get-Prop $job 'pay' '')).Trim()
-  if (-not $payVal) { $payVal = $(if ($isEn) { 'Not specified' } else { 'غير محدد' }) }
-  $y = $script:_curY; & $addRow $(if ($isEn) { 'Payment' } else { 'طريقة الدفع' }) $payVal $fBold 3 $fBold $false $true
-  $noteVal = [string](Get-Prop $job 'note' '')
-  if ($noteVal) {
-    $y = $script:_curY; & $addCenter $noteVal $fSmall 3
-  }
-
-  # Optional ZATCA QR matrix sent directly from POS (no external QR library needed!)
-  $qrMatrix = Get-Prop $job 'qrMatrix' $null
-  $qrY = 0; $qrCell = 0; $qrSize = 0
-  if ($qrMatrix -and $qrMatrix.Count -gt 0) {
-    $n = $qrMatrix.Count
-    $qrCell = [Math]::Max(3, [int][Math]::Floor((190.0) / $n))
-    $qrSize = $n * $qrCell
-    $qrY = $script:_curY + 8
-    $script:_curY = $qrY + $qrSize + 8
-  }
-
-  $footerVal = [string](Get-Prop $job 'footer' '')
-  if ($footerVal) {
-    $y = $script:_curY; & $addHr
-    $y = $script:_curY; & $addCenter $footerVal $fSmall 3
-  }
-  $thanks = [string](Get-Prop $job 'thanks' '')
-  if (-not $thanks) { $thanks = $(if ($isEn) { 'Thank you' } else { 'شكرًا لزيارتك' }) }
-  $y = $script:_curY; & $addHr
-  $y = $script:_curY; & $addCenter $thanks $fBold 4
-  $y = $script:_curY; & $addCenter 'www.byartz.co' $fSmall 8
-
-  $mg.Dispose(); $scratch.Dispose()
-  $totalH = [Math]::Max(120, $script:_curY + 12)
-
-  $bmp = New-Object System.Drawing.Bitmap($width, $totalH)
-  $g = [System.Drawing.Graphics]::FromImage($bmp)
-  $g.Clear([System.Drawing.Color]::White)
-  $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::SingleBitPerPixelGridFit
-
-  foreach ($op in $ops) {
-    if ($op.kind -eq 'c') {
-      $rect = New-Object System.Drawing.RectangleF($pad, $op.y, $innerW, $op.h)
-      $g.DrawString($op.text, $op.font, $brush, $rect, $fmtC)
-    } elseif ($op.kind -eq 'r') {
-      $vfDraw = $(if ($op.valFont) { $op.valFont } else { $op.font })
-      $lwDraw = $(if ($op.lblW) { [float]$op.lblW } else { [float]($innerW * 0.68) })
-      $vwDraw = $(if ($op.valW) { [float]$op.valW } else { [float]($innerW * 0.32) })
-      if ($op.box) {
-        $g.DrawLine($penSolid, $pad, ($op.y + 1), ($width - $pad), ($op.y + 1))
-        $g.DrawLine($penSolid, $pad, ($op.y + $op.h - 2), ($width - $pad), ($op.y + $op.h - 2))
-      }
-      $fmtLD = New-Object System.Drawing.StringFormat
-      $fmtLD.Alignment = [System.Drawing.StringAlignment]::Near
-      $fmtLD.LineAlignment = $(if ($op.box) { [System.Drawing.StringAlignment]::Center } else { [System.Drawing.StringAlignment]::Near })
-      if (-not $isEn) { $fmtLD.FormatFlags = [System.Drawing.StringFormatFlags]::DirectionRightToLeft }
-      if ($op.noWrap) { $fmtLD.FormatFlags = $fmtLD.FormatFlags -bor [System.Drawing.StringFormatFlags]::NoWrap }
-      $fmtVD = New-Object System.Drawing.StringFormat
-      $fmtVD.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
-      $fmtVD.LineAlignment = $(if ($op.box) { [System.Drawing.StringAlignment]::Center } else { [System.Drawing.StringAlignment]::Near })
-      if ($isEn) {
-        $rL = New-Object System.Drawing.RectangleF($pad, $op.y, $lwDraw, $op.h)
-        $rV = New-Object System.Drawing.RectangleF(($pad + $innerW - $vwDraw), $op.y, $vwDraw, $op.h)
-        $fmtVD.Alignment = [System.Drawing.StringAlignment]::Far
-      } else {
-        $rL = New-Object System.Drawing.RectangleF(($pad + $innerW - $lwDraw), $op.y, $lwDraw, $op.h)
-        $rV = New-Object System.Drawing.RectangleF($pad, $op.y, $vwDraw, $op.h)
-        $fmtVD.Alignment = [System.Drawing.StringAlignment]::Near
-      }
-      $g.DrawString($op.lbl, $op.font, $brush, $rL, $fmtLD)
-      $g.DrawString($op.val, $vfDraw, $brush, $rV, $fmtVD)
-      $fmtLD.Dispose(); $fmtVD.Dispose()
-    } elseif ($op.kind -eq 'img') {
-      $g.DrawImage($op.img, $op.x, $op.y, $op.w, $op.h)
-    } elseif ($op.kind -eq 'hr') {
-      $g.DrawLine($pen, $pad, $op.y, ($width - $pad), $op.y)
-    }
-  }
-
-  if ($qrSize -gt 0) {
-    $qx0 = [int](($width - $qrSize) / 2)
-    for ($r = 0; $r -lt $qrMatrix.Count; $r++) {
-      $rowStr = [string]$qrMatrix[$r]
-      for ($c = 0; $c -lt $rowStr.Length; $c++) {
-        if ($rowStr[$c] -eq '1') {
-          $g.FillRectangle($brush, $qx0 + ($c * $qrCell), $qrY + ($r * $qrCell), $qrCell, $qrCell)
+      $sw = $src.Width; $sh = $src.Height
+      $lastBlack = -1
+      for ($y = 0; $y -lt $sh; $y++) {
+        for ($x = 0; $x -lt $sw; $x++) {
+          $c = $src.GetPixel($x, $y)
+          $lum = 0.299 * $c.R + 0.587 * $c.G + 0.114 * $c.B
+          if ($lum -lt 168) { $lastBlack = $y; break }
         }
       }
+      $outH = $(if ($lastBlack -lt 0) { 16 } else { [Math]::Min($sh, [Math]::Max(16, $lastBlack + 25)) })
+      $out = New-Object System.Drawing.Bitmap($width, $outH, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+      $g = [System.Drawing.Graphics]::FromImage($out)
+      $g.Clear([System.Drawing.Color]::White)
+      $g.DrawImage($src, 0, 0, $width, $outH)
+      $g.Dispose()
+      return $out
+    } finally {
+      $src.Dispose()
     }
+  } finally {
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
   }
-
-  if ($logoBmp) { try { $logoBmp.Dispose() } catch {} }
-  $g.Dispose(); $pen.Dispose(); $penSolid.Dispose()
-  $fGrand.Dispose(); $fTitle.Dispose(); $fStore.Dispose(); $fInvTitle.Dispose(); $fBold.Dispose(); $fNorm.Dispose(); $fSmall.Dispose()
-  return $bmp
 }
 
 function Test-IdemSeen([string]$key) {
@@ -772,27 +562,19 @@ function Get-AllowedOrigin([string]$reqOrigin) {
 }
 
 function New-TestReceiptJob($cfg) {
+  $w = $(if ($cfg.paper -eq 58) { 384 } else { 576 })
+  $dt = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+  $html = '<!doctype html><html dir="rtl" lang="ar"><head><meta charset="utf-8"><style>body{margin:0;padding:18px;width:' + $w + 'px;box-sizing:border-box;font-family:"Segoe UI",Tahoma,Arial,sans-serif;text-align:center;color:#000;background:#fff}h2{margin:0 0 8px;font-size:24px}p{margin:4px 0;font-size:15px}</style></head><body><h2>Artz Print Agent</h2><p>تم الربط بنجاح (2.0.0-dumb-html)</p><p dir="ltr">' + $dt + '</p><p dir="ltr">' + $cfg.printer + ' · 127.0.0.1:' + $cfg.port + '</p></body></html>'
   return @{
-    idem      = 'test_' + ([guid]::NewGuid().ToString('N').Substring(0, 10))
-    seq       = 'TEST'
-    lang      = 'ar'
-    paper     = $cfg.paper
-    storeName = 'Artz POS — اختبار طباعة'
-    title     = 'تم الربط بنجاح (USB ESC/POS)'
-    dateText  = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
-    items     = @(
-      @{ ar = 'اختبار اللغة العربية (CITYPOS)'; q = 1; p = 10.00 },
-      @{ ar = 'Test English Line'; q = 1; p = 5.00 }
-    )
-    totals    = @(
-      @{ l = 'الإجمالي'; v = '15.00'; bold = $true; big = $true }
-    )
-    pay       = 'اختبار'
-    footer    = ('الطابعة: ' + $cfg.printer + ' · 127.0.0.1:' + $cfg.port)
-    thanks    = 'آرتز — وكيل الطباعة جاهز'
-    copies    = 1
-    cut       = $cfg.cut
-    drawer    = [bool]$cfg.drawer
+    idem   = 'test_' + ([guid]::NewGuid().ToString('N').Substring(0, 10))
+    seq    = 'TEST'
+    lang   = 'ar'
+    paper  = $cfg.paper
+    kind   = 'test'
+    html   = $html
+    copies = 1
+    cut    = $cfg.cut
+    drawer = [bool]$cfg.drawer
   }
 }
 
@@ -846,8 +628,10 @@ try {
         Send-JsonResp $resp 200 @{
           ok               = $true
           app              = 'artz-print-agent'
-          version          = '1.1.7'
-          font             = (Resolve-ReceiptFontName)
+          version          = '2.0.0-dumb-html'
+          mode             = 'html-passthrough'
+          template         = 'none'
+          renderer         = (Find-BrowserRenderer)
           bind             = ('127.0.0.1:' + $cfg.port)
           printer          = $cfg.printer
           resolved_printer = [string]$pSt.resolved_printer
@@ -915,6 +699,11 @@ try {
         $jobObj = ConvertTo-PlainObject ($js.DeserializeObject($bodyText))
         if ($null -eq $jobObj -or -not ($jobObj -is [System.Collections.IDictionary])) {
           Send-JsonResp $resp 400 @{ ok = $false; error = 'bad_json' } $origin
+          continue
+        }
+        $htmlIn = [string](Get-Prop $jobObj 'html' '')
+        if (-not $htmlIn.Trim()) {
+          Send-JsonResp $resp 400 @{ ok = $false; error = 'html_required'; msg_ar = 'الوكيل طابعة صمّاء تستقبل HTML جاهزًا من المتصفح فقط — حدّث شاشة الكاشير' } $origin
           continue
         }
         $idemHdr = [string]$req.Headers['Idempotency-Key']
